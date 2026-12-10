@@ -4,6 +4,7 @@ import { sessionFromPgn } from '../src/review-session';
 
 let listener: (message: any, sender: any, respond: (value: any) => void) => void;
 let onActivated: () => void;
+let onRemoved: (tabId: number) => void;
 let onConnect: (port: any) => void;
 let activeTab = 12;
 let activeUrl = 'https://lichess.org/analysis';
@@ -28,10 +29,15 @@ beforeEach(async () => {
             local: { setAccessLevel: vi.fn(), get: async () => ({ ...local }), set: async (value: object) => { Object.assign(local, value); } },
             sync: { set: vi.fn(async () => {}), setAccessLevel: vi.fn(), get: async () => ({ settings: { provider: 'ollama', keys: { openai: 'private-key' } } }) },
             session: { setAccessLevel: vi.fn(), get: async () => ({ ...session }),
-                set: async (value: object) => { Object.assign(session, value); }, remove: async (key: string) => { delete session[key]; } },
+                set: async (value: object) => { Object.assign(session, value); },
+                remove: async (keys: string | string[]) => {
+                    for (const key of Array.isArray(keys) ? keys : [keys]) delete session[key];
+                },
+            },
         },
         tabs: { query: async () => [{ id: activeTab, url: activeUrl }], get: async () => ({ id: activeTab, url: activeUrl }), sendMessage: tabSend,
-            onActivated: { addListener: (fn: () => void) => { onActivated = fn; } }, onRemoved: { addListener: vi.fn() } },
+            onActivated: { addListener: (fn: () => void) => { onActivated = fn; } },
+            onRemoved: { addListener: (fn: typeof onRemoved) => { onRemoved = fn; } } },
         windows: { onFocusChanged: { addListener: vi.fn() } },
         permissions: { contains: vi.fn(async () => true) },
         action: { onClicked: { addListener: vi.fn() } }, sidePanel: { setPanelBehavior: vi.fn() },
@@ -158,6 +164,48 @@ it('routes review directly to its source page without a panel and pauses hidden 
     onActivated();
     await vi.waitFor(() => expect(session.activeAnalysis).toBeUndefined());
     expect(tabSend).toHaveBeenCalledWith(12, expect.objectContaining({ type: 'REVIEW_ERROR', text: expect.stringContaining('paused') }));
+});
+
+it('keeps selected review active when an unrelated tab closes and resumes the sweep on completion', async () => {
+    activeUrl = 'https://lichess.org/abcdefgh';
+    const source = { ...page, url: activeUrl };
+    const saved = sessionFromPgn('[Result "1-0"]\n\n1. e4 e5 1-0', { url: activeUrl, gameId: 'abcdefgh', tabId: 12 });
+    session['siteReview:12'] = saved;
+    vi.mocked(chrome.scripting.executeScript).mockResolvedValue([{ result: {
+        url: activeUrl, pageUrl: activeUrl, gameId: 'abcdefgh', completed: true,
+        allowed: true, fen: saved.moves[0].afterFen, ply: 1, orientation: 'white',
+    } }] as never);
+    const selected = {
+        type: 'REVIEW_ANALYZE', sessionId: saved.id, requestId: 'selected-ply',
+        initialFen: saved.initialFen, moves: saved.moves.map(move => move.uci), ply: 1, ai: false,
+    };
+    const startedReviews = () => runtimeSend.mock.calls
+        .map(([message]) => message).filter(message => message.type === 'REVIEW_START');
+
+    // Start a whole-game sweep, then preempt it with a selected-move request.
+    expect(await send({ type: 'REVIEW_RUN_CONTROL', sessionId: saved.id, action: 'show' }, source)).toEqual({ ok: true });
+    await vi.waitFor(() => expect(startedReviews()).toHaveLength(1));
+    const interrupted = startedReviews()[0].request;
+    expect(interrupted).toMatchObject({ background: true, sessionId: saved.id });
+    expect(await send(selected, source)).toEqual({ ok: true });
+    expect(startedReviews()).toHaveLength(2);
+    expect(session.activeAnalysis).toMatchObject({ requestId: selected.requestId, tabId: 12 });
+
+    const commandsBeforeClose = runtimeSend.mock.calls.length;
+    onRemoved(99);
+    // Drain the promise continuations from the mocked Chrome operations.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(startedReviews()).toHaveLength(2);
+    expect(session.activeAnalysis).toMatchObject({ requestId: selected.requestId, tabId: 12 });
+    expect(runtimeSend.mock.calls.slice(commandsBeforeClose)).toEqual([]);
+
+    listener({ target: 'background', manual: false, event: {
+        type: 'REVIEW_ENGINE_COMPLETE', tabId: 12, sessionId: saved.id, requestId: selected.requestId, ply: 1,
+    } }, engine, () => {});
+    await vi.waitFor(() => expect(startedReviews()).toHaveLength(3));
+    expect(startedReviews()[2]).toMatchObject({
+        tabId: 12, request: { background: true, sessionId: saved.id, ply: interrupted.ply },
+    });
 });
 
 it('serializes review restoration, validates the source page, and keeps deleted active history deleted',async()=>{

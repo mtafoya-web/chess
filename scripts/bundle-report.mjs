@@ -6,12 +6,33 @@ const walk = (directory, prefix = '') => readdirSync(directory, { withFileTypes:
     const name = `${prefix}${entry.name}`;
     return entry.isDirectory() ? walk(`${directory}/${entry.name}`, `${name}/`) : [name];
 });
+
 const files = walk('dist').map(file => { const bytes = readFileSync(`dist/${file}`); return { file, bytes: bytes.length, gzipBytes: gzipSync(bytes, { level: 9 }).length }; });
-const baseline = JSON.parse(readFileSync('docs/bundle-baseline.json', 'utf8'));
+const baselinePath = 'docs/bundle-baseline.json';
+const baseline = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, 'utf8')) : null;
 const stableName = file => file.replace(/-[A-Za-z0-9_-]{8}(?=\.(?:js|css)$)/, '');
 const report = { totalBytes: files.reduce((n, f) => n + f.bytes, 0), files };
-console.table(files.filter(f => f.bytes > 10000).sort((a, b) => b.bytes - a.bytes).map(f => ({ file: f.file, bytes: f.bytes, gzip: f.gzipBytes, change: f.bytes - (baseline.files.find(b => stableName(b.file) === stableName(f.file))?.bytes ?? 0) })));
-console.log(`Package: ${report.totalBytes.toLocaleString()} bytes (${(report.totalBytes - baseline.totalBytes).toLocaleString()} versus baseline).`);
+
+console.table(
+  files
+    .filter(f => f.bytes > 10000)
+    .sort((a, b) => b.bytes - a.bytes)
+    .map(f => {
+      const baseBytes = baseline?.files.find(b => stableName(b.file) === stableName(f.file))?.bytes;
+      return {
+        file: f.file,
+        bytes: f.bytes,
+        gzip: f.gzipBytes,
+        change: baseBytes !== undefined ? f.bytes - baseBytes : 'N/A',
+      };
+    })
+);
+
+const diffSummary = baseline 
+  ? `${(report.totalBytes - baseline.totalBytes).toLocaleString()} versus baseline` 
+  : 'no baseline found';
+console.log(`Package: ${report.totalBytes.toLocaleString()} bytes (${diffSummary}).`);
+
 const contexts = ['extension', 'content'].flatMap(context => existsSync(`.bundle/modules-${context}.json`) ? JSON.parse(readFileSync(`.bundle/modules-${context}.json`, 'utf8')).map(m => ({ ...m, context })) : []);
 const duplicates = new Map();
 for (const module of contexts) {

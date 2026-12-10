@@ -1,7 +1,7 @@
 import {reviewProgress,canCoach} from './review-progress';
 import type {SearchProfile} from './review-scoring';
 import { DEFAULT_REVIEW_PREFERENCES, type ReviewPreferences } from './review-scoring';
-import { matchingGame, summarizeReview, coachingText, type ReviewState } from './review-model';
+import { matchingGame, summarizeReview, coachingText, type PracticeRecord, type ReviewState } from './review-model';
 import type { ReviewControl } from './messages';
 import type { ReviewAction } from './review-tools';
 import { matchesBoard, type Position } from './adapters';
@@ -16,6 +16,7 @@ import { buildBoardContext } from './board-context';
 import type { OpeningContext } from './opening-context';
 import { explanationStatus, type ExplanationProgress } from './explanation-state';
 import { providerFailureText } from './provider-failures';
+import { ReviewPractice } from './review-practice';
 
 type Result = Extract<ReviewEvent, { type: 'REVIEW_RESULT' }>;
 type Send = (message: object) => Promise<any>;
@@ -43,7 +44,7 @@ export class InPageReviewController {
     private explanationRequest?: NonNullable<InPageReviewController['request']>;
     private why = false;
     private teaching?: { ply: number; uci: string; san: string; pv: string };
-    private practice?: { move: ReviewSession['moves'][number]; assessment: Result; revealed: boolean; solved: boolean };
+    private readonly practice: ReviewPractice;
     private publishedView = '';
     private get state(): ReviewState { return {session:this.currentSession!,assessments:[...this.results.values()],preferences:this.preferences,running:this.sweep,updatedAt:Date.now(),attempts:[]}; }
 
@@ -52,6 +53,7 @@ export class InPageReviewController {
     get session() { return this.currentSession; }
 
     constructor(private card: Card, private overlay: Overlay, private send: Send) {
+        this.practice = new ReviewPractice(card, (ply, outcome) => this.recordAttempt(ply, outcome));
         card.learning.onAction = (action, value) => { void this.learningAction(action, value); };
         card.onReviewAI = () => {
              this.progress();
@@ -122,13 +124,16 @@ export class InPageReviewController {
         }
         this.selected = ply; this.currentSession!.selectedPly = ply;
         const signature = `${this.currentSession!.id}|${ply}|${snapshot.path ?? ''}|${position.fen}`;
-        if (this.practice) {
-            if (ply !== this.practice.move.ply && ply !== this.practice.move.ply-1) this.endPractice();
+        const practicePly = this.practice.ply;
+        if (practicePly !== undefined) {
+            if (ply !== practicePly && ply !== practicePly - 1) this.endPractice();
             else {
-                this.signature=signature;this.overlay.clear();
-                if (!this.request) this.card.status.textContent='Practice ready. Enter a move or choose its squares.';
-                this.card.learning.boardNote(ply===this.practice.move.ply-1 ? 'The website board shows the exercise position.' : "The exercise starts one move earlier than the board. Use the website's previous-move control to view it; your answer is checked from that earlier position.");
-                this.progress();return;
+                this.signature = signature;
+                this.overlay.clear();
+                if (!this.request) this.card.status.textContent = 'Practice ready. Enter a move or choose its squares.';
+                this.practice.showBoardNote(ply === practicePly - 1);
+                this.progress();
+                return;
             }
         }
         if (this.teaching && ply !== this.teaching.ply-1) this.teaching=undefined;
@@ -160,15 +165,7 @@ export class InPageReviewController {
             && ('ply' in event) && (event.ply !== this.selected || !this.verified())) return;
         if (!this.verified()) { this.invalidate('Position changed. Waiting for the website’s selected move.'); return; }
         if (event.type === 'REVIEW_PRACTICE_RESULT') {
-            if (!this.practice || event.ply!==this.practice.move.ply) return;
-            this.request=undefined;this.card.learning.setPending(false);
-            if (event.uncertain) this.card.learning.message('The searches disagree. This answer needs deeper analysis and will not count toward your progress.');
-            else if (event.accepted) {
-                this.practice.solved=true;
-                this.card.learning.message("Good solution. This move keeps the position close to the engine's preferred continuation.");
-                this.recordAttempt(this.card.learning.hinted?'hinted':'solved');
-                this.card.learning.complete();
-            } else { this.card.learning.message('There is a stronger move. Compare forcing replies, try a hint, or enter another answer.'); this.recordAttempt('missed'); }
+            if (this.practice.handleResult(event)) this.request = undefined;
             return;
         }
         if (event.type === 'REVIEW_ENGINE_COMPLETE') {
@@ -188,7 +185,7 @@ export class InPageReviewController {
         } else if (event.type === 'REVIEW_TEXT') {
             if (request.ply !== this.selected || !this.verified()) return;
             request.explanation = { text: event.text, provider: event.provider };
-            if (request.ply === this.selected && !this.practice && !this.results.get(request.ply)?.feedback?.provisional) this.card.showReviewAI(event.text, event.provider);
+            if (request.ply === this.selected && this.practice.ply === undefined && !this.results.get(request.ply)?.feedback?.provisional) this.card.showReviewAI(event.text, event.provider);
             this.onRequestRefresh();
         } else if (event.type === 'REVIEW_EXPLANATION_STATE') {
             const expectedFen = request.ply ? this.currentSession.moves[request.ply - 1]?.afterFen : this.currentSession.initialFen;
@@ -211,8 +208,10 @@ export class InPageReviewController {
             }
 
         } else if (event.type === 'REVIEW_ERROR') {
-            if (this.practice) {
-                this.request=undefined;this.card.learning.setPending(false);this.card.learning.message('Your answer could not be checked. Retry it or return to the game.');return;
+            if (this.practice.ply !== undefined) {
+                this.request = undefined;
+                this.practice.checkFailed('Your answer could not be checked. Retry it or return to the game.');
+                return;
             }
             this.request = undefined;  this.progress();
             const text = this.results.has(this.selected!) ? 'Stockfish feedback is ready. Additional analysis is unavailable.' : event.text;
@@ -256,7 +255,7 @@ export class InPageReviewController {
         }
         this.cancel(); this.currentSession = undefined; this.position = undefined; this.snapshot = undefined;
         this.selected = undefined; this.signature = ''; this.sweep = false; this.results.clear(); this.assessmentSignatures.clear(); this.aiText.clear(); this.openings.clear();
-        this.failedSelection = undefined; this.retrySelected = false;this.teaching=undefined;this.practice=undefined;this.card.learning.stop();this.card.host.removeAttribute('data-practice');this.publishedView='';
+        this.failedSelection = undefined; this.retrySelected = false;this.teaching=undefined;this.practice.stop();this.publishedView='';
         this.overlay.clear(); this.card.setReviewIssues([]); this.card.setReviewMode(false); this.card.clear('Review stopped.');
     }
 
@@ -323,7 +322,7 @@ export class InPageReviewController {
     private render() {
         if (!this.verified()) return;
         this.progress();
-        if (this.practice) return;
+        if (this.practice.ply !== undefined) return;
         if (this.teaching && this.selected===this.teaching.ply-1) {
             this.card.heading.textContent=`Before move ${this.teaching.ply % 2 ? Math.ceil(this.teaching.ply/2)+'.' : Math.ceil(this.teaching.ply/2)+'...'} - Better alternative`;
             this.card.explanation.textContent=`The engine preferred ${this.teaching.san}. One searched continuation: ${this.teaching.pv}`;
@@ -355,10 +354,10 @@ export class InPageReviewController {
         });
         this.card.setReviewIssues(issues,this.selected);
         if (this.currentSession && this.selected !== undefined) {
-            const view=JSON.stringify([this.currentSession.id,this.selected??0,this.sweep,this.practice?.move.ply]);
+            const view=JSON.stringify([this.currentSession.id,this.selected??0,this.sweep,this.practice.ply]);
             if (view!==this.publishedView) {
                 this.publishedView=view;
-                void this.send({type:'REVIEW_VIEW',sessionId:this.currentSession.id,ply:this.selected??0,running:this.sweep,practicePly:this.practice?.move.ply}).catch(()=>{});
+                void this.send({type:'REVIEW_VIEW',sessionId:this.currentSession.id,ply:this.selected??0,running:this.sweep,practicePly:this.practice.ply}).catch(()=>{});
             }
         }
 
@@ -410,69 +409,146 @@ export class InPageReviewController {
         return location.hostname==='lichess.org' && document.querySelector('.round__app')
             ? 'Choose Analysis board on Lichess to continue reviewing this game.' : fallback;
     }
-    private recordAttempt(outcome: 'solved'|'hinted'|'revealed'|'skipped'|'missed') {
-        if (!this.currentSession || !this.practice) return;
-        void this.send({type:'REVIEW_PRACTICE_RECORD',sessionId:this.currentSession.id,ply:this.practice.move.ply,outcome}).catch(()=>{});
-    }
-    private endPractice() {
-        this.cancel();this.practice=undefined;this.card.learning.stop();this.card.host.removeAttribute('data-practice');this.signature='';this.progress();
-    }
-    private async learningAction(action: ReviewAction, value?: string | ReviewPreferences) {
+    private recordAttempt(ply: number, outcome: PracticeRecord['outcome']) {
         if (!this.currentSession) return;
-        if (action==='preferences' && value && typeof value!=='string') {
-            this.preferences=value;this.aiText.clear();this.render();
-            await this.send({type:'REVIEW_CONTROL',sessionId:this.currentSession.id,action:'preferences',preferences:value}).catch(()=>{});return;
+        void this.send({ type: 'REVIEW_PRACTICE_RECORD', sessionId: this.currentSession.id, ply, outcome }).catch(() => {});
+    }
+
+    private endPractice() {
+        this.cancel();
+        this.practice.stop();
+        this.signature = '';
+        this.progress();
+    }
+
+    private async startPractice() {
+        const session = this.currentSession;
+        const ply = this.selected;
+        if (!session || !ply || !this.verified()) return;
+        const assessment = this.results.get(ply);
+        const move = session.moves[ply - 1];
+        if (!assessment || !move || !canCoach(assessment) || !reviewProblem(assessment.feedback?.label)) return;
+
+        // Pause the whole-game sweep while practice uses the position before the played move.
+        void this.send({ type: 'REVIEW_RUN_CONTROL', sessionId: session.id, action: 'pause' });
+        this.cancel();
+        this.teaching = undefined;
+        if (!this.practice.start(move, assessment, this.preferences)) return;
+        this.overlay.clear();
+        this.progress();
+        if (!await this.navigate(ply - 1)) {
+            this.card.learning.boardNote(this.navigationHelp("Use the website's previous-move control to view the exercise position. Your answer is checked from before the played move."));
         }
-        if (action==='cancel' || action==='skip') {
-            const ply=this.practice?.move.ply;
-            if(action==='skip'&&!this.practice?.solved)this.recordAttempt('skipped');
-            this.endPractice();if(ply!==undefined)await this.navigate(ply);this.onRequestRefresh();return;
+    }
+
+    private async returnFromPractice() {
+        const ply = this.practice.ply;
+        this.endPractice();
+        if (ply !== undefined) await this.navigate(ply);
+        this.onRequestRefresh();
+    }
+
+    private async checkPractice(attempt?: string) {
+        const session = this.currentSession;
+        const ply = this.practice.ply;
+        if (!session || ply === undefined) return;
+        if (attempt === undefined || !this.practice.canCheck || !this.verified()) {
+            this.card.learning.message('Return to the exercise position on the website before checking your move.');
+            return;
         }
-        if (action==='hint') {this.card.learning.hint();return;}
-        if (action==='reveal') {if(this.practice&&!this.practice.revealed&&!this.practice.solved){this.recordAttempt('revealed');this.practice.revealed=true;}this.card.learning.reveal();return;}
-        if (action==='check' && typeof value==='string' && this.practice && !this.practice.solved && !this.practice.revealed && this.verified()) {
-            this.cancel();this.card.learning.setPending(true);this.card.learning.message('Checking your move with a deeper engine search...');
-            const session=this.currentSession,id=crypto.randomUUID(),ply=this.practice.move.ply;
-            this.request={id,ply,ai:false,background:false,signature:this.signature};
-            const response=await this.send({type:'REVIEW_ANALYZE',sessionId:session.id,requestId:id,initialFen:session.initialFen,moves:session.moves.map(m=>m.uci),ply,ai:false,background:false,profile:'confirm',attempt:value}).catch(()=>({error:'Extension unavailable. Retry your answer.'}));
-            if (response?.error && this.request?.id===id) {this.request=undefined;this.card.learning.setPending(false);this.card.learning.message(response.error);}return;
+
+        this.cancel();
+        this.practice.startCheck();
+        const id = crypto.randomUUID();
+        this.request = { id, ply, ai: false, background: false, signature: this.signature };
+        const response = await this.send({
+            type: 'REVIEW_ANALYZE',
+            sessionId: session.id,
+            requestId: id,
+            initialFen: session.initialFen,
+            moves: session.moves.map(move => move.uci),
+            ply,
+            ai: false,
+            background: false,
+            profile: 'confirm',
+            attempt,
+        }).catch(() => ({ error: 'Extension unavailable. Retry your answer.' }));
+        if (response?.error && this.request?.id === id) {
+            this.request = undefined;
+            this.practice.checkFailed(response.error);
         }
-        if (action==='check' && this.practice) { this.card.learning.message('Return to the exercise position on the website before checking your move.');return; }
-        if (action==='next') {
-            if (!this.verified()) return;
-            const moments=summarizeReview(this.state).moments;
-            const ply=moments.find(p=>p>(this.selected??0))??moments[0];
-            if(ply===undefined){this.card.status.textContent=this.results.size>=this.currentSession.moves.length?'No confirmed key moments for this selection. Browse the game or change the player filter.':'Key moments will appear as analysis finishes.';return;}
-            this.cancel();if(!await this.navigate(ply))this.card.status.textContent=this.navigationHelp(`Use the website's move list to select move ${Math.ceil(ply/2)}${ply%2?'.':'...'}.`);return;
-        }
-        if (action==='why') {
-            const assessment=this.results.get(this.selected!);
-            if(!assessment?.feedback || !canCoach(assessment) || !this.insight(assessment).cues.length)return;
-            this.why=!this.why;this.card.learning.element.querySelector('[data-action="why"]')!.setAttribute('aria-pressed',String(this.why));this.render();return;
-        }
-        if (action==='deeper' && this.selected!==undefined) {this.analyze(this.selected,true,false,'confirm');return;}
-        if (action==='better') {
-            if(this.teaching){const ply=this.teaching.ply;this.teaching=undefined;await this.navigate(ply);this.onRequestRefresh();return;}
-            const a=this.results.get(this.selected!),best=a?.before?.candidates[0];
-            if(!best || this.selected===undefined)return;
-            this.cancel();this.teaching={ply:this.selected,uci:best.uci,san:best.san,pv:best.pv};
-            if(!await this.navigate(this.selected-1)){this.teaching=undefined;this.card.details.open=true;this.card.status.textContent=this.navigationHelp("The better move is in Details. Use the website's controls to view the previous position; no arrow was drawn.");}return;
-        }
-        if (action==='practice' && this.selected && this.verified()) {
-            const assessment=this.results.get(this.selected);const move=this.currentSession.moves[this.selected-1];
-            if(!assessment || !move || !canCoach(assessment) || !reviewProblem(assessment.feedback?.label))return;
-            void this.send({type:'REVIEW_RUN_CONTROL',sessionId:this.currentSession.id,action:'pause'});
-            this.cancel();this.teaching=undefined;
-            this.card.learning.update(move,assessment,this.preferences);this.card.learning.resetForm();
-            if(!this.card.learning.start())return;
-            this.practice={move,assessment,revealed:false,solved:false};this.card.host.setAttribute('data-practice','');this.overlay.clear();this.progress();
-            if(!await this.navigate(move.ply-1))this.card.learning.boardNote(this.navigationHelp("Use the website's previous-move control to view the exercise position. Your answer is checked from before the played move."));return;
+    }
+
+    private async learningAction(action: ReviewAction, value?: string | ReviewPreferences) {
+        const session = this.currentSession;
+        if (!session) return;
+        switch (action) {
+            case 'practice': return this.startPractice();
+            case 'hint': this.card.learning.hint(); return;
+            case 'reveal': this.practice.reveal(); return;
+            case 'skip': this.practice.skip(); return this.returnFromPractice();
+            case 'cancel': return this.returnFromPractice();
+            case 'check': return this.checkPractice(typeof value === 'string' ? value : undefined);
+            case 'preferences':
+                if (!value || typeof value === 'string') return;
+                this.preferences = value;
+                this.aiText.clear();
+                this.render();
+                await this.send({ type: 'REVIEW_CONTROL', sessionId: session.id, action: 'preferences', preferences: value }).catch(() => {});
+                return;
+            case 'next': {
+                if (!this.verified()) return;
+                const moments = summarizeReview(this.state).moments;
+                const ply = moments.find(moment => moment > (this.selected ?? 0)) ?? moments[0];
+                if (ply === undefined) {
+                    this.card.status.textContent = this.results.size >= session.moves.length
+                        ? 'No confirmed key moments for this selection. Browse the game or change the player filter.'
+                        : 'Key moments will appear as analysis finishes.';
+                    return;
+                }
+                this.cancel();
+                if (!await this.navigate(ply)) {
+                    this.card.status.textContent = this.navigationHelp(`Use the website's move list to select move ${Math.ceil(ply / 2)}${ply % 2 ? '.' : '...'}.`);
+                }
+                return;
+            }
+            case 'why': {
+                const assessment = this.results.get(this.selected!);
+                if (!assessment?.feedback || !canCoach(assessment) || !this.insight(assessment).cues.length) return;
+                this.why = !this.why;
+                this.card.learning.element.querySelector('[data-action="why"]')!.setAttribute('aria-pressed', String(this.why));
+                this.render();
+                return;
+            }
+            case 'deeper':
+                if (this.selected !== undefined) this.analyze(this.selected, true, false, 'confirm');
+                return;
+            case 'better': {
+                if (this.teaching) {
+                    const ply = this.teaching.ply;
+                    this.teaching = undefined;
+                    await this.navigate(ply);
+                    this.onRequestRefresh();
+                    return;
+                }
+                const ply = this.selected;
+                const best = ply === undefined ? undefined : this.results.get(ply)?.before?.candidates[0];
+                if (!best || ply === undefined) return;
+                this.cancel();
+                this.teaching = { ply, uci: best.uci, san: best.san, pv: best.pv };
+                if (!await this.navigate(ply - 1)) {
+                    this.teaching = undefined;
+                    this.card.details.open = true;
+                    this.card.status.textContent = this.navigationHelp("The better move is in Details. Use the website's controls to view the previous position; no arrow was drawn.");
+                }
+                return;
+            }
         }
     }
 
     private draw() {
         if (!this.verified()) { this.overlay.clear(); return; }
-        if (this.practice) {this.overlay.clear();return;}
+        if (this.practice.ply !== undefined) { this.overlay.clear(); return; }
         if (this.teaching && this.selected===this.teaching.ply-1) {
             this.overlay.setLayers(this.position!.board,this.position!.orientation,{heatmap:[],arrows:this.preferences.visuals?[{uci:this.teaching.uci,kind:'best',rank:1}]:[],reviewCues:[]});return;
         }
