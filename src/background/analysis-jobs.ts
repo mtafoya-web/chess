@@ -70,8 +70,9 @@ export function createAnalysisJobs(dependencies: JobDependencies) {
     }
     async function cancel(tabId?: number) {
         for (const id of store.tabIds()) if (tabId === undefined || id === tabId) await coordinator.control(id, 'hide');
-        coordinator.release();
+        // Closing an unrelated tab must leave the selected job ahead of the sweep.
         if (tabId !== undefined && active?.tabId !== tabId && pendingTabId !== tabId) return;
+        coordinator.release();
         if (active?.sessionId) broadcast({
             type: 'REVIEW_ERROR',
             requestId: active.requestId,

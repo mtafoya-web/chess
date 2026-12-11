@@ -10,6 +10,7 @@ dist/
 
 # Planning and generated documentation
 docs/
+PROJECT_SOURCE_GUIDE.md
 
 # Local release archives
 releases/
